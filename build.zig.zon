@@ -1,6 +1,6 @@
 .{
     .name = .eph_cli,
-    .version = "0.0.0",
+    .version = "0.2.0-dev",
     .fingerprint = 0xc25b1aab1f300c16,
     .minimum_zig_version = "0.17.1",
     .paths = .{
