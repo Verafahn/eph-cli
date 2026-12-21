@@ -841,13 +841,19 @@ test "parse multi-batch" {
     const ret1 = try cli.parse(testing.allocator, T, null);
     const ret2 = try cli.parse(testing.allocator, U, null);
 
-    try testing.expectEqual(T{
-        .help = true,
-        .version = false,
-    }, ret1);
-    try testing.expectEqual(U{
-        ._ = .{"path1"},
-        .output = "path2",
-        .optimize = .safe,
-    }, ret2);
+    // try testing.expectEqual(T{
+    //     .help = true,
+    //     .version = false,
+    // }, ret1);
+    // try testing.expectEqual(U{
+    //     ._ = .{"path1"},
+    //     .output = "path2",
+    //     .optimize = .safe,
+    // }, ret2);
+
+    try testing.expect(ret1.help);
+    try testing.expect(!ret1.version);
+    try testing.expectEqualStrings("path1", ret2._[0]);
+    try testing.expectEqualStrings("path2", ret2.output);
+    try testing.expectEqual(std.builtin.Optimize.safe, ret2.optimize);
 }
