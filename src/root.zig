@@ -23,35 +23,67 @@
 //!
 //! 以下是一种典型的应用方式
 //! ```
-//! const Args = union(enum) {
-//!     version: void,
-//!     help: void,
-//!     // ...
+//! const std = @import("std");
+//! const cli = @import("cli");
+//! const log = std.log.scoped(.typical);
+//! const CLI = cli.CLI(.{
+//!     .alias_table = "short_name",
+//! });
+//!
+//! const ArgsStep1 = struct {
+//!     version: bool = false,
+//!     help: bool = false,
+//!
+//!     pub const short_name = .{
+//!         .version = "v",
+//!         .help = "h",
+//!     };
+//! };
+//!
+//! const ArgsStep2 = struct {
+//!     _: struct { [:0]const u8 },
+//!     output: ?[:0]const u8,
+//!
+//!     pub const short_name = .{
+//!         .output = "o",
+//!     };
 //! };
 //!
 //! pub fn main(init: std.process.Init) !void {
+//!     const gpa = init.gpa;
 //!     const arena = init.arena.allocator();
 //!     const args = try init.minimal.args.toSlice(arena);
-//!     var cli: CLI(.{}) = try .init(init.gpa, args[1..]);
-//!     defer cli.deinit(init.gpa);
-//!     var diag: Diagnosis = .init(init.gpa);
+//!
+//!     var cliparser: CLI = try .init(gpa, args[1..]);
+//!     defer cliparser.deinit(gpa);
+//!
+//!     const capture = try cliparser.captureArgs(gpa);
+//!     _ = capture;
+//!     const ret1 = try cliparser.parse(gpa, ArgsStep1, null);
+//!
+//!     if (ret1.help) {
+//!         log.info("Show help info.", .{});
+//!         return;
+//!     }
+//!     if (ret1.version) {
+//!         log.info("Print version number.", .{});
+//!         return;
+//!     }
+//!
+//!     var diag: cli.Diagnosis = .init(gpa);
 //!     defer diag.deinit();
-//!     const result = cli.parse(Args, init.gpa, .{
-//!         .diag = &diag,
-//!     }) catch |err| switch (err) {
-//!         error.ParserError => {
-//!             if (diag.report) |report| {
-//!                 std.debug.print("{s}", .{report});
-//!             }
-//!             return error.CLIError;
-//!         },
-//!         else => return err,
+//!     const ret2 = cliparser.parse(gpa, ArgsStep2, &diag) catch |err| {
+//!         if (err == error.OutOfMemory) return err;
+//!         for (diag.errors.items) |e| {
+//!             log.err("{any}", .{e});
+//!         }
+//!         return;
 //!     };
-//!     const payload: Args = result;
-//!     const capture: []const [:0]const u8 = result.capture;
-//!     _ = .{ payload, capture };
+//!
+//!     log.info("In: {s}", .{ret2._[0]});
+//!     log.info("Out: {s}", .{ret2.output orelse "default"});
 //! }
-//! ```
+//!```
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
