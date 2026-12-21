@@ -32,7 +32,7 @@
 //! pub fn main(init: std.process.Init) !void {
 //!     const arena = init.arena.allocator();
 //!     const args = try init.minimal.args.toSlice(arena);
-//!     var cli: CLIParser = try .init(init.gpa, args[1..]);
+//!     var cli: CLI(.{}) = try .init(init.gpa, args[1..]);
 //!     defer cli.deinit(init.gpa);
 //!     var diag: Diagnosis = .init(init.gpa);
 //!     defer diag.deinit();
@@ -56,10 +56,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
-const log = std.log.scoped(.CLIParser);
+const log = std.log.scoped(.Self);
 const meta = std.meta;
 const FieldAttrs = std.lang.Type.Struct.FieldAttributes;
-const CLIParser = @This();
 pub const Diagnosis = @import("Diagnosis.zig");
 pub const Error = error{ParserError} || Allocator.Error;
 
@@ -75,7 +74,7 @@ pub const Config = struct {
     /// 位置参数捕获字段名
     ///
     /// 该参数用于解析结构体时捕获位置参数，它会在所有选项参数解析完成后捕获
-    comptime position_field: [:0]const u8 = "_",
+    position_field: [:0]const u8 = "_",
     /// 别名表
     ///
     /// 该参数用于生成短命令别名表，例如：
@@ -92,436 +91,17 @@ pub const Config = struct {
     /// ```
     /// 解析器会以`--output`、`--output=*`、`-o`和`-o=*`搜索`output`的参数值；
     /// 以`--optimize`、`--optimize=*`、`-O`和`-O=*`搜索`optimize`的参数值
-    comptime alias_table: [:0]const u8 = "alias",
+    alias_table: [:0]const u8 = "alias",
     /// 该名称用于告诉解析器如果子命令表中其它的命令全部匹配失败则返回该标签的联合体，
     /// 该标签对应的联合体类型必须为`void`类型
-    comptime ignore_subcmd: [:0]const u8 = "_",
+    ignore_subcmd: [:0]const u8 = "_",
     /// 默认进制数
     ///
     /// 它用于解释命令行参数输入的数字默认应该采用什么进制解释；如果想要传递不同进制的数字，
     /// 则需要通过`base#Number`形式传递值，`base`为十进制下的进制数，`Number`是`base`
     /// 进制下的数字，例如`2#01110110`、`8#12345670`、`16#AABBEFEF`等
     default_base: u8 = 10,
-    diag: ?*Diagnosis = null,
 };
-
-args: []const [:0]const u8,
-/// 使用者可以通过修改此字段以跳过某些位置的值
-used: []bool,
-
-pub const Iterator = struct {
-    ref: *CLIParser,
-    p: usize,
-
-    pub const Item = struct {
-        arg: [:0]const u8,
-        used: *bool,
-        index: usize,
-    };
-
-    /// 此函数只会迭代尚未消耗的值
-    pub fn next(self: *Iterator) ?Item {
-        while (self.p < self.ref.args.len) {
-            defer self.p += 1;
-            if (!self.ref.used[self.p]) {
-                return .{
-                    .arg = self.ref.args[self.p],
-                    .used = &self.ref.used[self.p],
-                    .index = self.p,
-                };
-            }
-        }
-        return null;
-    }
-};
-
-pub fn iterator(self: *CLIParser) Iterator {
-    return .{
-        .ref = self,
-        .p = 0,
-    };
-}
-
-pub fn init(allocator: Allocator, args: []const [:0]const u8) !CLIParser {
-    const used = try allocator.alloc(bool, args.len);
-    @memset(used, false);
-    return .{
-        .args = args,
-        .used = used,
-    };
-}
-
-/// `allocator`接受的分配器必须和`init`所接受的为同一分配器
-pub fn deinit(self: *CLIParser, allocator: Allocator) void {
-    allocator.free(self.used);
-    self.* = undefined;
-}
-
-pub fn captureArgs(self: *CLIParser, allocator: Allocator, config: Config) Allocator.Error![]const [:0]const u8 {
-    const pos = blk: {
-        for (self.args, 0..) |arg, i| {
-            if (std.mem.eql(u8, arg, config.dilimiter)) {
-                break :blk i;
-            }
-        }
-        return &.{};
-    };
-    const args = self.args;
-    self.args = args[0..pos];
-    const used = try allocator.alloc(bool, self.args.len);
-    @memcpy(used, self.used[0..pos]);
-    allocator.free(self.used);
-    self.used = used;
-    return args[pos + 1 ..];
-}
-
-pub fn parse(self: *CLIParser, allocator: Allocator, comptime Args: type, config: Config) Error!Args {
-    const copy = try allocator.alloc(bool, self.used.len);
-    defer allocator.free(copy);
-    @memcpy(copy, self.used);
-    errdefer @memcpy(self.used, copy);
-
-    switch (@typeInfo(Args)) {
-        .void => return {},
-        .pointer => return try self.parseFromPointer(Args, config),
-        .int => return try self.parseFromInt(Args, config),
-        .float => return try self.parseFromFloat(Args, config),
-        .bool => return try self.parseFromBool(config),
-        .@"enum" => return try self.parseFromEnum(Args, config),
-        .@"struct" => |info| if (info.is_tuple) {
-            return try self.parseFromTuple(allocator, Args, config);
-        } else {
-            return try self.parseFromStruct(allocator, Args, config);
-        },
-        .optional => return try self.parseFromOptional(allocator, Args, config),
-        .@"union" => return try self.parseFromUnion(allocator, Args, config),
-        else => compileError("Unsupport type '{any}'.", .{Args}),
-    }
-}
-
-fn parseFromPointer(self: *CLIParser, comptime Pointer: type, config: Config) Error!Pointer {
-    const info = @typeInfo(Pointer).pointer;
-    if (info.child == u8) {
-        if (!info.attrs.@"const") {
-            compileError("String pointers must be constant pointers.", .{});
-        }
-        var iter = self.iterator();
-        if (iter.next()) |value| {
-            value.used.* = true;
-            return @ptrCast(@alignCast(value.arg));
-        } else {
-            if (config.diag) |diag| {
-                try diag.pushError(.missing_string);
-            }
-            return Error.ParserError;
-        }
-    } else compileError(
-        "Only string pointers are supported, please use 'usize' for other pointers.",
-        .{},
-    );
-}
-
-fn parseFromInt(self: *CLIParser, comptime Int: type, config: Config) Error!Int {
-    var iter = self.iterator();
-    if (iter.next()) |value| {
-        value.used.* = true;
-        return parseInt(
-            Int,
-            value.arg,
-            config.default_base,
-        ) catch |err| {
-            if (config.diag) |diag| {
-                try diag.pushError(.{ .int = .{
-                    .err = switch (err) {
-                        error.Overflow => .overflow,
-                        error.InvaildBase => .invaild_base,
-                        error.InvalidCharacter => .invaild_char,
-                    },
-                    .i = value.index,
-                    .type_id = typeid(Int),
-                } });
-            }
-            return Error.ParserError;
-        };
-    } else {
-        if (config.diag) |diag| {
-            try diag.pushError(.missing_int);
-        }
-        return Error.ParserError;
-    }
-}
-
-fn parseFromFloat(self: *CLIParser, comptime Float: type, config: Config) Error!Float {
-    var iter = self.iterator();
-    if (iter.next()) |value| {
-        value.used.* = true;
-        return std.fmt.parseFloat(Float, value.arg) catch {
-            if (config.diag) |diag| {
-                try diag.pushError(.{ .invaild_float_char = .{
-                    .i = value.index,
-                    .type_id = typeid(Float),
-                } });
-            }
-            return Error.ParserError;
-        };
-    } else {
-        if (config.diag) |diag| {
-            try diag.pushError(.missing_float);
-        }
-        return Error.ParserError;
-    }
-}
-
-fn parseFromBool(self: *CLIParser, config: Config) Error!bool {
-    var iter = self.iterator();
-    if (iter.next()) |value| {
-        value.used.* = true;
-        if (std.mem.eql(u8, value.arg, "true")) {
-            return true;
-        } else if (std.mem.eql(u8, value.arg, "false")) {
-            return false;
-        } else {
-            if (config.diag) |diag| {
-                try diag.pushError(.{ .invaild_bool_value = .{
-                    .i = value.index,
-                } });
-            }
-            return Error.ParserError;
-        }
-    } else {
-        if (config.diag) |diag| {
-            try diag.pushError(.missing_bool);
-        }
-        return Error.ParserError;
-    }
-}
-
-fn parseFromEnum(self: *CLIParser, comptime Enum: type, config: Config) Error!Enum {
-    const info = @typeInfo(Enum).@"enum";
-    if (info.mode == .nonexhaustive) {
-        compileError("Enumeration must be exhaustive, non exhaustive enumeration should use integers.");
-    }
-    var iter = self.iterator();
-    if (iter.next()) |value| {
-        inline for (info.field_names) |name| {
-            if (std.mem.eql(u8, value.arg, name)) {
-                value.used.* = true;
-                return @field(Enum, name);
-            }
-        } else {
-            if (config.diag) |diag| {
-                comptime var list: []const u8 = "";
-                inline for (info.field_names) |name| {
-                    list = list ++ "'" ++ name ++ @as([]const u8, "', ");
-                }
-                try diag.pushError(.{ .invaild_enum_value = .{
-                    .i = value.index,
-                    .type_id = typeid(Enum),
-                } });
-            }
-            return Error.ParserError;
-        }
-    } else {
-        if (config.diag) |diag| {
-            try diag.pushError(.missing_enum);
-        }
-        return Error.ParserError;
-    }
-}
-
-fn parseFromTuple(self: *CLIParser, allocator: Allocator, comptime Tuple: type, config: Config) Error!Tuple {
-    const info = @typeInfo(Tuple).@"struct";
-    var result: Tuple = undefined;
-    inline for (info.field_types, 0..) |F, i| {
-        result[i] = try self.parse(allocator, F, config);
-    }
-    return result;
-}
-
-fn parseFromOptional(self: *CLIParser, allocator: Allocator, comptime Optional: type, config: Config) Error!Optional {
-    const info = @typeInfo(Optional).optional;
-    return self.parse(allocator, info.child, config) catch |err|
-        if (err == error.ParserError) null else return err;
-}
-
-fn parseFromStruct(self: *CLIParser, allocator: Allocator, comptime Struct: type, config: Config) Error!Struct {
-    const info = @typeInfo(Struct).@"struct";
-    const set: std.StaticStringMap(void) = .initComptime(.{
-        .{ config.position_field, {} },
-    });
-    var result: Struct = undefined;
-    inline for (info.field_names, info.field_types) |name, F| if (!set.has(name)) {
-        const long_name = try std.mem.concat(allocator, u8, &.{ config.long_prefix, name });
-        const long_assgin_prefix = try std.mem.concat(allocator, u8, &.{ long_name, config.assgin });
-        const short_name: ?[]u8, const short_assgin_prefix: ?[]u8 = blk: {
-            if (@hasDecl(Struct, config.alias_table) and @hasField(@TypeOf(@field(Struct, config.alias_table)), name)) {
-                const short_name = try std.mem.concat(allocator, u8, &.{
-                    config.short_prefix,
-                    @field(@field(Struct, config.alias_table), name),
-                });
-                const short_assgin_prefix = try std.mem.concat(allocator, u8, &.{ short_name, config.assgin });
-                break :blk .{ short_name, short_assgin_prefix };
-            }
-            break :blk .{ null, null };
-        };
-        defer {
-            allocator.free(long_name);
-            allocator.free(long_assgin_prefix);
-            if (short_name) |sname| allocator.free(sname);
-            if (short_assgin_prefix) |prefix| allocator.free(prefix);
-        }
-
-        var iter = self.iterator();
-        var is_current_value = false;
-        var found = false;
-        while (iter.next()) |value| {
-            if (is_current_value) {
-                var parser: CLIParser = try .init(allocator, self.args[value.index..]);
-                defer parser.deinit(allocator);
-                @field(result, name) = blk: {
-                    if (parser.parse(allocator, F, config)) |ret| {
-                        break :blk ret;
-                    } else |err| {
-                        if (err == error.ParserError and @FieldType(Struct, name) == bool) {
-                            break :blk true;
-                        }
-                        return err;
-                    }
-                };
-                @memcpy(self.used[value.index..], parser.used);
-                found = true;
-                break;
-            }
-            if (std.mem.cutPrefix(u8, value.arg, long_assgin_prefix)) |arg| {
-                const argv = try allocator.dupeSentinel(u8, arg, 0);
-                defer allocator.free(argv);
-                var parser: CLIParser = try .init(allocator, &.{argv});
-                defer parser.deinit(allocator);
-                @field(result, name) = (try parser.parse(allocator, F, config));
-                value.used.* = true;
-                found = true;
-                break;
-            }
-            if (std.mem.eql(u8, value.arg, long_name)) {
-                is_current_value = true;
-                value.used.* = true;
-                continue;
-            }
-            if (short_assgin_prefix) |prefix| {
-                if (std.mem.cutPrefix(u8, value.arg, prefix)) |arg| {
-                    const argv = try allocator.dupeSentinel(u8, arg, 0);
-                    defer allocator.free(argv);
-                    var parser: CLIParser = try .init(allocator, &.{argv});
-                    defer parser.deinit(allocator);
-                    @field(result, name) = (try parser.parse(allocator, F, config));
-                    value.used.* = true;
-                    found = true;
-                    break;
-                }
-            }
-            if (short_name) |sname| {
-                if (std.mem.eql(u8, value.arg, sname)) {
-                    is_current_value = true;
-                    value.used.* = true;
-                    continue;
-                }
-            }
-        } else if (is_current_value) {
-            var parser: CLIParser = try .init(allocator, &.{});
-            defer parser.deinit(allocator);
-            @field(result, name) = blk: {
-                if (parser.parse(allocator, F, config)) |ret| {
-                    break :blk ret;
-                } else |err| {
-                    if (err == error.ParserError and @FieldType(Struct, name) == bool) {
-                        break :blk true;
-                    }
-                    return err;
-                }
-            };
-            found = true;
-            break;
-        }
-        if (!found) {
-            @field(result, name) = blk: {
-                const field_info = meta.fieldInfo(
-                    Struct,
-                    meta.stringToEnum(
-                        meta.FieldEnum(Struct),
-                        name,
-                    ).?,
-                );
-                const Field: type = field_info.type;
-                const attrs: FieldAttrs = field_info.attrs;
-                if (attrs.default_value_ptr) |ptr| {
-                    break :blk @as(*const F, @ptrCast(@alignCast(ptr))).*;
-                } else if (@typeInfo(Field) == .optional) {
-                    break :blk null;
-                } else {
-                    if (config.diag) |diag| {
-                        try diag.pushError(.{ .missing_option = .{
-                            .type_id = typeid(Struct),
-                            .option = name,
-                        } });
-                    }
-                    return error.ParserError;
-                }
-            };
-        }
-    };
-    if (@hasField(Struct, config.position_field)) {
-        const F = @FieldType(Struct, config.position_field);
-        if (@typeInfo(F) != .@"struct" or !@typeInfo(F).@"struct".is_tuple) {
-            compileError(
-                "The positional parameter field '{s}' must be of tuple struct type",
-                .{config.position_field},
-            );
-        }
-        @field(result, config.position_field) =
-            try self.parseFromTuple(allocator, F, config);
-    }
-    return result;
-}
-
-fn parseFromUnion(self: *CLIParser, allocator: Allocator, comptime Union: type, config: Config) Error!Union {
-    const info = @typeInfo(Union).@"union";
-    const set: std.StaticStringMap(void) = .initComptime(.{
-        .{ config.ignore_subcmd, {} },
-    });
-    var index: usize = undefined;
-    inline for (info.field_names, info.field_types) |name, F| {
-        if (!set.has(name)) {
-            var iter = self.iterator();
-            if (iter.next()) |item| {
-                index = item.index;
-                if (std.mem.eql(u8, item.arg, name)) {
-                    item.used.* = true;
-                    return @unionInit(Union, name, try self.parse(allocator, F, config));
-                }
-            } else {
-                if (config.diag) |diag| {
-                    try diag.pushError(.missing_subcmd);
-                }
-                return Error.ParserError;
-            }
-        }
-    } else {
-        if (@hasField(Union, config.ignore_subcmd) and @FieldType(Union, config.ignore_subcmd) == void) {
-            return @unionInit(Union, config.ignore_subcmd, {});
-        } else {
-            if (config.diag) |diag| {
-                var iter = self.iterator();
-                const value = iter.next().?;
-                try diag.pushError(.{ .invaild_subcmd = .{
-                    .i = value.index,
-                    .type_id = typeid(Union),
-                    .name = value.arg,
-                } });
-            }
-            return Error.ParserError;
-        }
-    }
-}
 
 fn parseInt(comptime T: type, buf: []const u8, default_base: u8) !T {
     const prefix_pos = std.mem.find(u8, buf, "#");
@@ -550,13 +130,445 @@ fn compileError(comptime fmt: [:0]const u8, comptime args: anytype) noreturn {
     @compileError(std.fmt.comptimePrint(fmt, args));
 }
 
+pub fn CLI(comptime config: Config) type {
+    return struct {
+        const Self = @This();
+
+        args: []const [:0]const u8,
+        /// 使用者可以通过修改此字段以跳过某些位置的值
+        used: []bool,
+
+        pub const Iterator = struct {
+            ref: *Self,
+            p: usize,
+
+            pub const Item = struct {
+                arg: [:0]const u8,
+                used: *bool,
+                index: usize,
+            };
+
+            /// 此函数只会迭代尚未被消耗的值，即 `used` 尚被标记为 `false` 的值
+            pub fn next(self: *Iterator) ?Item {
+                while (self.p < self.ref.args.len) {
+                    defer self.p += 1;
+                    if (!self.ref.used[self.p]) {
+                        return .{
+                            .arg = self.ref.args[self.p],
+                            .used = &self.ref.used[self.p],
+                            .index = self.p,
+                        };
+                    }
+                }
+                return null;
+            }
+        };
+
+        pub fn iterator(self: *Self) Iterator {
+            return .{
+                .ref = self,
+                .p = 0,
+            };
+        }
+
+        pub fn init(allocator: Allocator, args: []const [:0]const u8) !Self {
+            const used = try allocator.alloc(bool, args.len);
+            @memset(used, false);
+            return .{
+                .args = args,
+                .used = used,
+            };
+        }
+
+        /// `allocator`接受的分配器必须和`init`所接受的为同一分配器
+        pub fn deinit(self: *Self, allocator: Allocator) void {
+            allocator.free(self.used);
+            self.* = undefined;
+        }
+
+        /// `allocator`接受的分配器必须和`init`所接受的为同一分配器
+        ///
+        /// **此函数可能会导致已创建的迭代器失效**
+        pub fn captureArgs(self: *Self, allocator: Allocator) Allocator.Error![]const [:0]const u8 {
+            const pos = blk: {
+                for (self.args, 0..) |arg, i| {
+                    if (std.mem.eql(u8, arg, config.dilimiter)) {
+                        break :blk i;
+                    }
+                }
+                return &.{};
+            };
+            const args = self.args;
+            self.args = args[0..pos];
+            const used = try allocator.alloc(bool, self.args.len);
+            @memcpy(used, self.used[0..pos]);
+            allocator.free(self.used);
+            self.used = used;
+            return args[pos + 1 ..];
+        }
+
+        /// 以 `Args` 作为解析模板解析命令行参数数据
+        ///
+        /// 返回值中引用的所有指针其生命周期与传入`init`的参数列表生命周期相同
+        pub fn parse(self: *Self, allocator: Allocator, comptime Args: type, diagnosis: ?*Diagnosis) Error!Args {
+            const copy = try allocator.alloc(bool, self.used.len);
+            defer allocator.free(copy);
+            @memcpy(copy, self.used);
+            errdefer @memcpy(self.used, copy);
+
+            switch (@typeInfo(Args)) {
+                .void => return {},
+                .pointer => return try self.parseFromPointer(Args, diagnosis),
+                .int => return try self.parseFromInt(Args, diagnosis),
+                .float => return try self.parseFromFloat(Args, diagnosis),
+                .bool => return try self.parseFromBool(diagnosis),
+                .@"enum" => return try self.parseFromEnum(Args, diagnosis),
+                .@"struct" => |info| if (info.is_tuple) {
+                    return try self.parseFromTuple(allocator, Args, diagnosis);
+                } else {
+                    return try self.parseFromStruct(allocator, Args, diagnosis);
+                },
+                .optional => return try self.parseFromOptional(allocator, Args, diagnosis),
+                .@"union" => return try self.parseFromUnion(allocator, Args, diagnosis),
+                else => compileError("Unsupport type '{any}'.", .{Args}),
+            }
+        }
+
+        fn parseFromPointer(self: *Self, comptime Pointer: type, diagnosis: ?*Diagnosis) Error!Pointer {
+            const info = @typeInfo(Pointer).pointer;
+            if (info.child == u8) {
+                if (!info.attrs.@"const") {
+                    compileError("String pointers must be constant pointers.", null);
+                }
+                var iter = self.iterator();
+                if (iter.next()) |value| {
+                    value.used.* = true;
+                    return @ptrCast(@alignCast(value.arg));
+                } else {
+                    if (diagnosis) |diag| {
+                        try diag.pushError(.missing_string);
+                    }
+                    return Error.ParserError;
+                }
+            } else compileError(
+                "Only string pointers are supported, please use 'usize' for other pointers.",
+                .{},
+            );
+        }
+
+        fn parseFromInt(self: *Self, comptime Int: type, diagnosis: ?*Diagnosis) Error!Int {
+            var iter = self.iterator();
+            if (iter.next()) |value| {
+                value.used.* = true;
+                return parseInt(
+                    Int,
+                    value.arg,
+                    config.default_base,
+                ) catch |err| {
+                    if (diagnosis) |diag| {
+                        try diag.pushError(.{ .int = .{
+                            .err = switch (err) {
+                                error.Overflow => .overflow,
+                                error.InvaildBase => .invaild_base,
+                                error.InvalidCharacter => .invaild_char,
+                            },
+                            .i = value.index,
+                            .type_id = typeid(Int),
+                        } });
+                    }
+                    return Error.ParserError;
+                };
+            } else {
+                if (diagnosis) |diag| {
+                    try diag.pushError(.missing_int);
+                }
+                return Error.ParserError;
+            }
+        }
+
+        fn parseFromFloat(self: *Self, comptime Float: type, diagnosis: ?*Diagnosis) Error!Float {
+            var iter = self.iterator();
+            if (iter.next()) |value| {
+                value.used.* = true;
+                return std.fmt.parseFloat(Float, value.arg) catch {
+                    if (diagnosis) |diag| {
+                        try diag.pushError(.{ .invaild_float_char = .{
+                            .i = value.index,
+                            .type_id = typeid(Float),
+                        } });
+                    }
+                    return Error.ParserError;
+                };
+            } else {
+                if (diagnosis) |diag| {
+                    try diag.pushError(.missing_float);
+                }
+                return Error.ParserError;
+            }
+        }
+
+        fn parseFromBool(self: *Self, diagnosis: ?*Diagnosis) Error!bool {
+            var iter = self.iterator();
+            if (iter.next()) |value| {
+                value.used.* = true;
+                if (std.mem.eql(u8, value.arg, "true")) {
+                    return true;
+                } else if (std.mem.eql(u8, value.arg, "false")) {
+                    return false;
+                } else {
+                    if (diagnosis) |diag| {
+                        try diag.pushError(.{ .invaild_bool_value = .{
+                            .i = value.index,
+                        } });
+                    }
+                    return Error.ParserError;
+                }
+            } else {
+                if (diagnosis) |diag| {
+                    try diag.pushError(.missing_bool);
+                }
+                return Error.ParserError;
+            }
+        }
+
+        fn parseFromEnum(self: *Self, comptime Enum: type, diagnosis: ?*Diagnosis) Error!Enum {
+            const info = @typeInfo(Enum).@"enum";
+            if (info.mode == .nonexhaustive) {
+                compileError("Enumeration must be exhaustive, non exhaustive enumeration should use integers.");
+            }
+            var iter = self.iterator();
+            if (iter.next()) |value| {
+                inline for (info.field_names) |name| {
+                    if (std.mem.eql(u8, value.arg, name)) {
+                        value.used.* = true;
+                        return @field(Enum, name);
+                    }
+                } else {
+                    if (diagnosis) |diag| {
+                        comptime var list: []const u8 = "";
+                        inline for (info.field_names) |name| {
+                            list = list ++ "'" ++ name ++ @as([]const u8, "', ");
+                        }
+                        try diag.pushError(.{ .invaild_enum_value = .{
+                            .i = value.index,
+                            .type_id = typeid(Enum),
+                        } });
+                    }
+                    return Error.ParserError;
+                }
+            } else {
+                if (diagnosis) |diag| {
+                    try diag.pushError(.missing_enum);
+                }
+                return Error.ParserError;
+            }
+        }
+
+        fn parseFromTuple(self: *Self, allocator: Allocator, comptime Tuple: type, diagnosis: ?*Diagnosis) Error!Tuple {
+            const info = @typeInfo(Tuple).@"struct";
+            var result: Tuple = undefined;
+            inline for (info.field_types, 0..) |F, i| {
+                result[i] = try self.parse(allocator, F, diagnosis);
+            }
+            return result;
+        }
+
+        fn parseFromOptional(self: *Self, allocator: Allocator, comptime Optional: type, diagnosis: ?*Diagnosis) Error!Optional {
+            const info = @typeInfo(Optional).optional;
+            if (diagnosis) |diag| diag.lock();
+            defer if (diagnosis) |diag| diag.unlock();
+            return self.parse(allocator, info.child, diagnosis) catch |err|
+                if (err == error.ParserError) null else return err;
+        }
+
+        fn parseFromStruct(self: *Self, allocator: Allocator, comptime Struct: type, diagnosis: ?*Diagnosis) Error!Struct {
+            const info = @typeInfo(Struct).@"struct";
+            const set: std.StaticStringMap(void) = .initComptime(.{
+                .{ config.position_field, {} },
+            });
+            var result: Struct = undefined;
+            inline for (info.field_names, info.field_types) |name, F| if (!set.has(name)) {
+                const long_name = try std.mem.concat(allocator, u8, &.{ config.long_prefix, name });
+                const long_assgin_prefix = try std.mem.concat(allocator, u8, &.{ long_name, config.assgin });
+                const short_name: ?[]u8, const short_assgin_prefix: ?[]u8 = blk: {
+                    if (@hasDecl(Struct, config.alias_table) and @hasField(@TypeOf(@field(Struct, config.alias_table)), name)) {
+                        const short_name = try std.mem.concat(allocator, u8, &.{
+                            config.short_prefix,
+                            @field(@field(Struct, config.alias_table), name),
+                        });
+                        const short_assgin_prefix = try std.mem.concat(allocator, u8, &.{ short_name, config.assgin });
+                        break :blk .{ short_name, short_assgin_prefix };
+                    }
+                    break :blk .{ null, null };
+                };
+                defer {
+                    allocator.free(long_name);
+                    allocator.free(long_assgin_prefix);
+                    if (short_name) |sname| allocator.free(sname);
+                    if (short_assgin_prefix) |prefix| allocator.free(prefix);
+                }
+
+                var iter = self.iterator();
+                var is_current_value = false;
+                var found = false;
+                while (iter.next()) |value| {
+                    if (is_current_value) {
+                        var parser: Self = try .init(allocator, self.args[value.index..]);
+                        defer parser.deinit(allocator);
+                        @field(result, name) = blk: {
+                            if (parser.parse(allocator, F, diagnosis)) |ret| {
+                                break :blk ret;
+                            } else |err| {
+                                if (err == error.ParserError and @FieldType(Struct, name) == bool) {
+                                    break :blk true;
+                                }
+                                return err;
+                            }
+                        };
+                        @memcpy(self.used[value.index..], parser.used);
+                        found = true;
+                        break;
+                    }
+                    if (std.mem.cutPrefix(u8, value.arg, long_assgin_prefix)) |arg| {
+                        const argv = try allocator.dupeSentinel(u8, arg, 0);
+                        defer allocator.free(argv);
+                        var parser: Self = try .init(allocator, &.{argv});
+                        defer parser.deinit(allocator);
+                        @field(result, name) = (try parser.parse(allocator, F, diagnosis));
+                        value.used.* = true;
+                        found = true;
+                        break;
+                    }
+                    if (std.mem.eql(u8, value.arg, long_name)) {
+                        is_current_value = true;
+                        value.used.* = true;
+                        continue;
+                    }
+                    if (short_assgin_prefix) |prefix| {
+                        if (std.mem.cutPrefix(u8, value.arg, prefix)) |arg| {
+                            const argv = try allocator.dupeSentinel(u8, arg, 0);
+                            defer allocator.free(argv);
+                            var parser: Self = try .init(allocator, &.{argv});
+                            defer parser.deinit(allocator);
+                            @field(result, name) = (try parser.parse(allocator, F, diagnosis));
+                            value.used.* = true;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (short_name) |sname| {
+                        if (std.mem.eql(u8, value.arg, sname)) {
+                            is_current_value = true;
+                            value.used.* = true;
+                            continue;
+                        }
+                    }
+                } else if (is_current_value) {
+                    var parser: Self = try .init(allocator, &.{});
+                    defer parser.deinit(allocator);
+                    @field(result, name) = blk: {
+                        if (parser.parse(allocator, F, diagnosis)) |ret| {
+                            break :blk ret;
+                        } else |err| {
+                            if (err == error.ParserError and @FieldType(Struct, name) == bool) {
+                                break :blk true;
+                            }
+                            return err;
+                        }
+                    };
+                    found = true;
+                    break;
+                }
+                if (!found) {
+                    @field(result, name) = blk: {
+                        const field_info = meta.fieldInfo(
+                            Struct,
+                            meta.stringToEnum(
+                                meta.FieldEnum(Struct),
+                                name,
+                            ).?,
+                        );
+                        const Field: type = field_info.type;
+                        const attrs: FieldAttrs = field_info.attrs;
+                        if (attrs.default_value_ptr) |ptr| {
+                            break :blk @as(*const F, @ptrCast(@alignCast(ptr))).*;
+                        } else if (@typeInfo(Field) == .optional) {
+                            break :blk null;
+                        } else {
+                            if (diagnosis) |diag| {
+                                try diag.pushError(.{ .missing_option = .{
+                                    .type_id = typeid(Struct),
+                                    .option = name,
+                                } });
+                            }
+                            return error.ParserError;
+                        }
+                    };
+                }
+            };
+            if (@hasField(Struct, config.position_field)) {
+                const F = @FieldType(Struct, config.position_field);
+                if (@typeInfo(F) != .@"struct" or !@typeInfo(F).@"struct".is_tuple) {
+                    compileError(
+                        "The positional parameter field '{s}' must be of tuple struct type",
+                        .{config.position_field},
+                    );
+                }
+                @field(result, config.position_field) =
+                    try self.parseFromTuple(allocator, F, diagnosis);
+            }
+            return result;
+        }
+
+        fn parseFromUnion(self: *Self, allocator: Allocator, comptime Union: type, diagnosis: ?*Diagnosis) Error!Union {
+            const info = @typeInfo(Union).@"union";
+            const set: std.StaticStringMap(void) = .initComptime(.{
+                .{ config.ignore_subcmd, {} },
+            });
+            var index: usize = undefined;
+            inline for (info.field_names, info.field_types) |name, F| {
+                if (!set.has(name)) {
+                    var iter = self.iterator();
+                    if (iter.next()) |item| {
+                        index = item.index;
+                        if (std.mem.eql(u8, item.arg, name)) {
+                            item.used.* = true;
+                            return @unionInit(Union, name, try self.parse(allocator, F, diagnosis));
+                        }
+                    } else {
+                        if (diagnosis) |diag| {
+                            try diag.pushError(.missing_subcmd);
+                        }
+                        return Error.ParserError;
+                    }
+                }
+            } else {
+                if (@hasField(Union, config.ignore_subcmd) and @FieldType(Union, config.ignore_subcmd) == void) {
+                    return @unionInit(Union, config.ignore_subcmd, {});
+                } else {
+                    if (diagnosis) |diag| {
+                        var iter = self.iterator();
+                        const value = iter.next().?;
+                        try diag.pushError(.{ .invaild_subcmd = .{
+                            .i = value.index,
+                            .type_id = typeid(Union),
+                            .name = value.arg,
+                        } });
+                    }
+                    return Error.ParserError;
+                }
+            }
+        }
+    };
+}
+
 test "remain args" {
     const T = struct {};
     const args: []const [:0]const u8 = &.{
         "a", "b", "c", "--", "d",
     };
 
-    var cli: CLIParser = try .init(std.testing.allocator, args);
+    var cli: CLI(.{}) = try .init(std.testing.allocator, args);
     defer cli.deinit(std.testing.allocator);
 
     var iter = cli.iterator();
@@ -568,8 +580,8 @@ test "remain args" {
     try testing.expectEqualStrings("d", iter.next().?.arg);
     try testing.expectEqual(null, iter.next());
 
-    const capture = try cli.captureArgs(testing.allocator, .{});
-    const ret = try cli.parse(testing.allocator, T, .{});
+    const capture = try cli.captureArgs(testing.allocator);
+    const ret = try cli.parse(testing.allocator, T, null);
     _ = capture;
     _ = ret;
 
@@ -587,11 +599,11 @@ test "parse strings" {
         "first", "second", "--", "third", "fourth", "fifth",
     };
 
-    var cli: CLIParser = try .init(std.testing.allocator, args);
+    var cli: CLI(.{}) = try .init(std.testing.allocator, args);
     defer cli.deinit(std.testing.allocator);
 
-    const capture = try cli.captureArgs(testing.allocator, .{});
-    const result = try cli.parse(testing.allocator, T, .{});
+    const capture = try cli.captureArgs(testing.allocator);
+    const result = try cli.parse(testing.allocator, T, null);
 
     try testing.expectEqualStrings(args[0], result[0]);
     try testing.expectEqualStrings(args[1], result[1]);
@@ -605,10 +617,10 @@ test "parse numbers" {
     const T = struct { u32, f32, usize };
     const args: []const [:0]const u8 = &.{ "42", "3.14", "16#ABCDEF00" };
 
-    var cli: CLIParser = try .init(std.testing.allocator, args);
+    var cli: CLI(.{}) = try .init(std.testing.allocator, args);
     defer cli.deinit(std.testing.allocator);
 
-    const result = try cli.parse(testing.allocator, T, .{});
+    const result = try cli.parse(testing.allocator, T, null);
 
     try testing.expectEqual(42, result[0]);
     try testing.expectEqual(3.14, result[1]);
@@ -619,10 +631,10 @@ test "parse bools" {
     const T = struct { bool, bool };
     const args: []const [:0]const u8 = &.{ "true", "false" };
 
-    var cli: CLIParser = try .init(std.testing.allocator, args);
+    var cli: CLI(.{}) = try .init(std.testing.allocator, args);
     defer cli.deinit(std.testing.allocator);
 
-    const result = try cli.parse(testing.allocator, T, .{});
+    const result = try cli.parse(testing.allocator, T, null);
 
     try testing.expectEqual(true, result[0]);
     try testing.expectEqual(false, result[1]);
@@ -636,10 +648,10 @@ test "parse enums" {
     };
     const T = struct { E, E, E };
     const args: []const [:0]const u8 = &.{ "first", "thrid", "second" };
-    var cli: CLIParser = try .init(std.testing.allocator, args);
+    var cli: CLI(.{}) = try .init(std.testing.allocator, args);
     defer cli.deinit(std.testing.allocator);
 
-    const result = try cli.parse(testing.allocator, T, .{});
+    const result = try cli.parse(testing.allocator, T, null);
 
     try testing.expectEqual(E.first, result[0]);
     try testing.expectEqual(E.thrid, result[1]);
@@ -654,10 +666,10 @@ test "parse optionals" {
     };
     const T = struct { E, ?usize, ?E };
     const args: []const [:0]const u8 = &.{ "first", "thrid" };
-    var cli: CLIParser = try .init(std.testing.allocator, args);
+    var cli: CLI(.{}) = try .init(std.testing.allocator, args);
     defer cli.deinit(std.testing.allocator);
 
-    const result = try cli.parse(testing.allocator, T, .{});
+    const result = try cli.parse(testing.allocator, T, null);
 
     try testing.expectEqual(E.first, result[0]);
     try testing.expectEqual(null, result[1]);
@@ -676,11 +688,11 @@ test "parse structs" {
     const args: []const [:0]const u8 = &.{
         "/path/to/file", "-o", "/path/to/output", "other", "options", "--", "subcmds",
     };
-    var cli: CLIParser = try .init(testing.allocator, args);
+    var cli: CLI(.{}) = try .init(testing.allocator, args);
     defer cli.deinit(testing.allocator);
 
-    const capture = try cli.captureArgs(testing.allocator, .{});
-    const result = try cli.parse(testing.allocator, T, .{});
+    const capture = try cli.captureArgs(testing.allocator);
+    const result = try cli.parse(testing.allocator, T, null);
 
     try testing.expectEqualStrings(args[0], result._[0]);
     try testing.expectEqualStrings(args[2], result.output);
@@ -722,13 +734,13 @@ const UnionTest = union(enum) {
 };
 
 test "parse union(subcmd)s - 1" {
-    var cli: CLIParser = try .init(testing.allocator, &.{
+    var cli: CLI(.{}) = try .init(testing.allocator, &.{
         "run", "/path/to/exe", "--optimize=safe", "other", "--", "args",
     });
     defer cli.deinit(testing.allocator);
 
-    const capture = try cli.captureArgs(testing.allocator, .{});
-    const result = try cli.parse(testing.allocator, UnionTest, .{});
+    const capture = try cli.captureArgs(testing.allocator);
+    const result = try cli.parse(testing.allocator, UnionTest, null);
 
     try testing.expectEqual(UnionTest{ .run = .{
         ._ = .{"/path/to/exe"},
@@ -742,12 +754,12 @@ test "parse union(subcmd)s - 1" {
 }
 
 test "parse union(subcmd)s - 2" {
-    var cli: CLIParser = try .init(testing.allocator, &.{
+    var cli: CLI(.{}) = try .init(testing.allocator, &.{
         "build", "/path/to/exe", "--optimize=safe", "-o", "/path/to/out",
     });
     defer cli.deinit(testing.allocator);
 
-    const result = try cli.parse(testing.allocator, UnionTest, .{});
+    const result = try cli.parse(testing.allocator, UnionTest, null);
 
     try testing.expectEqual(UnionTest{ .build = .{
         ._ = .{"/path/to/exe"},
@@ -757,12 +769,12 @@ test "parse union(subcmd)s - 2" {
 }
 
 test "parse union(subcmd)s - 3" {
-    var cli: CLIParser = try .init(testing.allocator, &.{
+    var cli: CLI(.{}) = try .init(testing.allocator, &.{
         "version",
     });
     defer cli.deinit(testing.allocator);
 
-    const result = try cli.parse(testing.allocator, UnionTest, .{});
+    const result = try cli.parse(testing.allocator, UnionTest, null);
 
     try testing.expectEqual(UnionTest.version, result);
 }
@@ -791,11 +803,11 @@ test "parse multi-batch" {
     const args: []const [:0]const u8 = &.{
         "path1", "-o", "path2", "-O=safe", "-h",
     };
-    var cli: CLIParser = try .init(testing.allocator, args);
+    var cli: CLI(.{}) = try .init(testing.allocator, args);
     defer cli.deinit(testing.allocator);
 
-    const ret1 = try cli.parse(testing.allocator, T, .{});
-    const ret2 = try cli.parse(testing.allocator, U, .{});
+    const ret1 = try cli.parse(testing.allocator, T, null);
+    const ret2 = try cli.parse(testing.allocator, U, null);
 
     try testing.expectEqual(ret1, T{
         .help = true,
