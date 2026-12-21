@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [release-v0.1.0]
   pull_request:
-    branches: [master]
+    branches: [release-v0.1.0]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
