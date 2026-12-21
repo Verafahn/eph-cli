@@ -841,13 +841,13 @@ test "parse multi-batch" {
     const ret1 = try cli.parse(testing.allocator, T, null);
     const ret2 = try cli.parse(testing.allocator, U, null);
 
-    try testing.expectEqual(ret1, T{
+    try testing.expectEqual(T{
         .help = true,
         .version = false,
-    });
-    try testing.expectEqual(ret2, U{
+    }, ret1);
+    try testing.expectEqual(U{
         ._ = .{"path1"},
         .output = "path2",
         .optimize = .safe,
-    });
+    }, ret2);
 }
