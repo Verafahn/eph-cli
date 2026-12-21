@@ -5,7 +5,7 @@ A command-line argument parser based on a recursive descent algorithm
 ## Usage
 
 ```
-zig fetch git+https://github.com/Verafahn/eph-cli.git --save
+zig fetch https://github.com/Verafahn/eph-cli/archive/refs/tags/v0.1.0.tar.gz --save
 ```
 
 `/build.zig`
