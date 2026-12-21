@@ -28,6 +28,11 @@ pub fn unlock(self: *Diagnosis) void {
     self.accept_error = true;
 }
 
+pub fn reset(self: *Diagnosis) void {
+    self.accept_error = true;
+    self.errors.clearRetainingCapacity();
+}
+
 pub const ErrorInfo = union(enum) {
     missing_string,
     missing_int,
