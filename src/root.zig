@@ -57,40 +57,11 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const log = std.log.scoped(.CLIParser);
-const i18n = @import("i18n.zig").i18n;
 const meta = std.meta;
 const FieldAttrs = std.lang.Type.Struct.FieldAttributes;
 const CLIParser = @This();
-
+pub const Diagnosis = @import("Diagnosis.zig");
 pub const Error = error{ParserError} || Allocator.Error;
-
-pub const Diagnosis = struct {
-    allocator: Allocator,
-    report: ?[]const u8 = null,
-
-    pub fn init(allocator: Allocator) Diagnosis {
-        return .{
-            .allocator = allocator,
-        };
-    }
-
-    pub fn deinit(self: *Diagnosis) void {
-        if (self.report) |report|
-            self.allocator.free(report);
-        self.* = undefined;
-    }
-
-    pub fn printReport(self: Diagnosis) void {
-        if (self.report) |report|
-            log.err("{s}", .{report});
-    }
-
-    pub fn fatel(self: *Diagnosis, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
-        if (self.report) |report|
-            self.allocator.free(report);
-        self.report = try self.allocator.print(fmt, args);
-    }
-};
 
 pub const Config = struct {
     /// 该分割符之后的参数会被原样捕获
@@ -224,7 +195,7 @@ pub fn parse(self: *CLIParser, allocator: Allocator, comptime Args: type, config
         },
         .optional => return try self.parseFromOptional(allocator, Args, config),
         .@"union" => return try self.parseFromUnion(allocator, Args, config),
-        else => @compileError(std.fmt.comptimePrint(i18n.cli.unsupport_type, .{Args})),
+        else => compileError("Unsupport type '{any}'.", .{Args}),
     }
 }
 
@@ -232,19 +203,22 @@ fn parseFromPointer(self: *CLIParser, comptime Pointer: type, config: Config) Er
     const info = @typeInfo(Pointer).pointer;
     if (info.child == u8) {
         if (!info.attrs.@"const") {
-            @compileError(i18n.cli.must_be_const_ptr);
+            compileError("String pointers must be constant pointers.", .{});
         }
         var iter = self.iterator();
         if (iter.next()) |value| {
             value.used.* = true;
             return @ptrCast(@alignCast(value.arg));
         } else {
-            if (config.diag) |d| {
-                try d.fatel(i18n.cli.str_failed, .{});
+            if (config.diag) |diag| {
+                try diag.pushError(.missing_string);
             }
             return Error.ParserError;
         }
-    } else @compileError(i18n.cli.only_str_ptr);
+    } else compileError(
+        "Only string pointers are supported, please use 'usize' for other pointers.",
+        .{},
+    );
 }
 
 fn parseFromInt(self: *CLIParser, comptime Int: type, config: Config) Error!Int {
@@ -257,23 +231,21 @@ fn parseFromInt(self: *CLIParser, comptime Int: type, config: Config) Error!Int 
             config.default_base,
         ) catch |err| {
             if (config.diag) |diag| {
-                switch (err) {
-                    error.Overflow => {
-                        try diag.fatel(i18n.cli.overflow, .{ self.args[value.index], Int });
+                try diag.pushError(.{ .int = .{
+                    .err = switch (err) {
+                        error.Overflow => .overflow,
+                        error.InvaildBase => .invaild_base,
+                        error.InvalidCharacter => .invaild_char,
                     },
-                    error.InvaildBase => {
-                        try diag.fatel(i18n.cli.invaild_base, .{self.args[value.index]});
-                    },
-                    error.InvalidCharacter => {
-                        try diag.fatel(i18n.cli.invaild_char, .{self.args[value.index]});
-                    },
-                }
+                    .i = value.index,
+                    .type_id = typeid(Int),
+                } });
             }
             return Error.ParserError;
         };
     } else {
         if (config.diag) |diag| {
-            try diag.fatel(i18n.cli.int_failed, .{});
+            try diag.pushError(.missing_int);
         }
         return Error.ParserError;
     }
@@ -285,13 +257,16 @@ fn parseFromFloat(self: *CLIParser, comptime Float: type, config: Config) Error!
         value.used.* = true;
         return std.fmt.parseFloat(Float, value.arg) catch {
             if (config.diag) |diag| {
-                try diag.fatel(i18n.cli.invaild_base, .{self.args[value.index]});
+                try diag.pushError(.{ .invaild_float_char = .{
+                    .i = value.index,
+                    .type_id = typeid(Float),
+                } });
             }
             return Error.ParserError;
         };
     } else {
         if (config.diag) |diag| {
-            try diag.fatel(i18n.cli.float_failed, .{});
+            try diag.pushError(.missing_float);
         }
         return Error.ParserError;
     }
@@ -307,13 +282,15 @@ fn parseFromBool(self: *CLIParser, config: Config) Error!bool {
             return false;
         } else {
             if (config.diag) |diag| {
-                try diag.fatel(i18n.cli.invaild_bool, .{self.args[value.index]});
+                try diag.pushError(.{ .invaild_bool_value = .{
+                    .i = value.index,
+                } });
             }
             return Error.ParserError;
         }
     } else {
         if (config.diag) |diag| {
-            try diag.fatel(i18n.cli.bool_failed, .{});
+            try diag.pushError(.missing_bool);
         }
         return Error.ParserError;
     }
@@ -322,7 +299,7 @@ fn parseFromBool(self: *CLIParser, config: Config) Error!bool {
 fn parseFromEnum(self: *CLIParser, comptime Enum: type, config: Config) Error!Enum {
     const info = @typeInfo(Enum).@"enum";
     if (info.mode == .nonexhaustive) {
-        @compileError(i18n.cli.enum_mode);
+        compileError("Enumeration must be exhaustive, non exhaustive enumeration should use integers.");
     }
     var iter = self.iterator();
     if (iter.next()) |value| {
@@ -337,13 +314,16 @@ fn parseFromEnum(self: *CLIParser, comptime Enum: type, config: Config) Error!En
                 inline for (info.field_names) |name| {
                     list = list ++ "'" ++ name ++ @as([]const u8, "', ");
                 }
-                try diag.fatel(i18n.cli.invaild_enum, .{ value.arg, list[0 .. list.len - 2] });
+                try diag.pushError(.{ .invaild_enum_value = .{
+                    .i = value.index,
+                    .type_id = typeid(Enum),
+                } });
             }
             return Error.ParserError;
         }
     } else {
         if (config.diag) |diag| {
-            try diag.fatel(i18n.cli.enum_failed, .{});
+            try diag.pushError(.missing_enum);
         }
         return Error.ParserError;
     }
@@ -479,7 +459,10 @@ fn parseFromStruct(self: *CLIParser, allocator: Allocator, comptime Struct: type
                     break :blk null;
                 } else {
                     if (config.diag) |diag| {
-                        try diag.fatel(i18n.cli.missing_arg, .{name});
+                        try diag.pushError(.{ .missing_option = .{
+                            .type_id = typeid(Struct),
+                            .option = name,
+                        } });
                     }
                     return error.ParserError;
                 }
@@ -489,7 +472,10 @@ fn parseFromStruct(self: *CLIParser, allocator: Allocator, comptime Struct: type
     if (@hasField(Struct, config.position_field)) {
         const F = @FieldType(Struct, config.position_field);
         if (@typeInfo(F) != .@"struct" or !@typeInfo(F).@"struct".is_tuple) {
-            @compileError(std.fmt.comptimePrint(i18n.cli.require_tuple, .{config.position_field}));
+            compileError(
+                "The positional parameter field '{s}' must be of tuple struct type",
+                .{config.position_field},
+            );
         }
         @field(result, config.position_field) =
             try self.parseFromTuple(allocator, F, config);
@@ -513,6 +499,9 @@ fn parseFromUnion(self: *CLIParser, allocator: Allocator, comptime Union: type, 
                     return @unionInit(Union, name, try self.parse(allocator, F, config));
                 }
             } else {
+                if (config.diag) |diag| {
+                    try diag.pushError(.missing_subcmd);
+                }
                 return Error.ParserError;
             }
         }
@@ -521,11 +510,13 @@ fn parseFromUnion(self: *CLIParser, allocator: Allocator, comptime Union: type, 
             return @unionInit(Union, config.ignore_subcmd, {});
         } else {
             if (config.diag) |diag| {
-                comptime var list: []const u8 = "";
-                inline for (info.field_names) |name| {
-                    list = list ++ "'" ++ name ++ @as([]const u8, "', ");
-                }
-                try diag.fatel(i18n.cli.invaild_enum, .{ self.args[index], list[0 .. list.len - 2] });
+                var iter = self.iterator();
+                const value = iter.next().?;
+                try diag.pushError(.{ .invaild_subcmd = .{
+                    .i = value.index,
+                    .type_id = typeid(Union),
+                    .name = value.arg,
+                } });
             }
             return Error.ParserError;
         }
@@ -540,6 +531,23 @@ fn parseInt(comptime T: type, buf: []const u8, default_base: u8) !T {
     } else {
         return try std.fmt.parseInt(T, buf, default_base);
     }
+}
+
+fn typeid(comptime T: type) [:0]const u8 {
+    switch (@typeInfo(T)) {
+        .@"enum",
+        .@"struct",
+        .@"union",
+        => {},
+        else => return @typeName(T),
+    }
+    if (@hasDecl(T, "id"))
+        return T.id;
+    return @typeName(T);
+}
+
+fn compileError(comptime fmt: [:0]const u8, comptime args: anytype) noreturn {
+    @compileError(std.fmt.comptimePrint(fmt, args));
 }
 
 test "remain args" {
