@@ -278,7 +278,11 @@ pub fn CLI(comptime config: Config) type {
                     return @ptrCast(@alignCast(value.arg));
                 } else {
                     if (diagnosis) |diag| {
-                        try diag.pushError(.missing_string);
+                        try diag.pushError(.{
+                            .i = null,
+                            .type_id = typeid(Pointer),
+                            .info = .missing_string,
+                        });
                     }
                     return Error.ParserError;
                 }
@@ -298,21 +302,25 @@ pub fn CLI(comptime config: Config) type {
                     config.default_base,
                 ) catch |err| {
                     if (diagnosis) |diag| {
-                        try diag.pushError(.{ .int = .{
-                            .err = switch (err) {
-                                error.Overflow => .overflow,
-                                error.InvaildBase => .invaild_base,
-                                error.InvalidCharacter => .invaild_char,
-                            },
+                        try diag.pushError(.{
                             .i = value.index,
                             .type_id = typeid(Int),
-                        } });
+                            .info = switch (err) {
+                                error.Overflow => .int_overflow,
+                                error.InvaildBase => .int_invaild_base,
+                                error.InvalidCharacter => .int_invaild_char,
+                            },
+                        });
                     }
                     return Error.ParserError;
                 };
             } else {
                 if (diagnosis) |diag| {
-                    try diag.pushError(.missing_int);
+                    try diag.pushError(.{
+                        .i = null,
+                        .info = .missing_int,
+                        .type_id = typeid(Int),
+                    });
                 }
                 return Error.ParserError;
             }
@@ -324,16 +332,21 @@ pub fn CLI(comptime config: Config) type {
                 value.used.* = true;
                 return std.fmt.parseFloat(Float, value.arg) catch {
                     if (diagnosis) |diag| {
-                        try diag.pushError(.{ .invaild_float_char = .{
+                        try diag.pushError(.{
                             .i = value.index,
                             .type_id = typeid(Float),
-                        } });
+                            .info = .invaild_float_char,
+                        });
                     }
                     return Error.ParserError;
                 };
             } else {
                 if (diagnosis) |diag| {
-                    try diag.pushError(.missing_float);
+                    try diag.pushError(.{
+                        .i = null,
+                        .info = .missing_float,
+                        .type_id = typeid(Float),
+                    });
                 }
                 return Error.ParserError;
             }
@@ -349,15 +362,21 @@ pub fn CLI(comptime config: Config) type {
                     return false;
                 } else {
                     if (diagnosis) |diag| {
-                        try diag.pushError(.{ .invaild_bool_value = .{
+                        try diag.pushError(.{
                             .i = value.index,
-                        } });
+                            .type_id = typeid(bool),
+                            .info = .invaild_bool_value,
+                        });
                     }
                     return Error.ParserError;
                 }
             } else {
                 if (diagnosis) |diag| {
-                    try diag.pushError(.missing_bool);
+                    try diag.pushError(.{
+                        .i = null,
+                        .info = .missing_bool,
+                        .type_id = typeid(bool),
+                    });
                 }
                 return Error.ParserError;
             }
@@ -381,16 +400,21 @@ pub fn CLI(comptime config: Config) type {
                         inline for (info.field_names) |name| {
                             list = list ++ "'" ++ name ++ @as([]const u8, "', ");
                         }
-                        try diag.pushError(.{ .invaild_enum_value = .{
+                        try diag.pushError(.{
                             .i = value.index,
+                            .info = .invaild_enum_value,
                             .type_id = typeid(Enum),
-                        } });
+                        });
                     }
                     return Error.ParserError;
                 }
             } else {
                 if (diagnosis) |diag| {
-                    try diag.pushError(.missing_enum);
+                    try diag.pushError(.{
+                        .i = null,
+                        .info = .missing_enum,
+                        .type_id = typeid(Enum),
+                    });
                 }
                 return Error.ParserError;
             }
@@ -400,6 +424,17 @@ pub fn CLI(comptime config: Config) type {
             const info = @typeInfo(Tuple).@"struct";
             var result: Tuple = undefined;
             inline for (info.field_types, 0..) |F, i| {
+                var iter = self.iterator();
+                const base_index = if (diagnosis) |diag| diag.base_index else 0;
+                if (diagnosis) |diag| {
+                    if (iter.next()) |value| {
+                        diag.setBaseIndex(value.index);
+                    } else {
+                        diag.setBaseIndex(self.args.len);
+                    }
+                }
+                defer if (diagnosis) |diag| diag.setBaseIndex(base_index);
+
                 result[i] = try self.parse(allocator, F, diagnosis);
             }
             return result;
@@ -407,8 +442,21 @@ pub fn CLI(comptime config: Config) type {
 
         fn parseFromOptional(self: *Self, allocator: Allocator, comptime Optional: type, diagnosis: ?*Diagnosis) Error!Optional {
             const info = @typeInfo(Optional).optional;
+
             if (diagnosis) |diag| diag.lock();
             defer if (diagnosis) |diag| diag.unlock();
+
+            var iter = self.iterator();
+            const base_index = if (diagnosis) |diag| diag.base_index else 0;
+            if (diagnosis) |diag| {
+                if (iter.next()) |value| {
+                    diag.setBaseIndex(value.index);
+                } else {
+                    diag.setBaseIndex(self.args.len);
+                }
+            }
+            defer if (diagnosis) |diag| diag.setBaseIndex(base_index);
+
             return self.parse(allocator, info.child, diagnosis) catch |err|
                 if (err == error.ParserError) null else return err;
         }
@@ -448,6 +496,10 @@ pub fn CLI(comptime config: Config) type {
                         var parser: Self = try .init(allocator, self.args[value.index..]);
                         defer parser.deinit(allocator);
                         @field(result, name) = blk: {
+                            const base_index = if (diagnosis) |diag| diag.base_index else 0;
+                            if (diagnosis) |diag| diag.setBaseIndex(value.index);
+                            defer if (diagnosis) |diag| diag.setBaseIndex(base_index);
+
                             if (parser.parse(allocator, F, diagnosis)) |ret| {
                                 break :blk ret;
                             } else |err| {
@@ -466,6 +518,11 @@ pub fn CLI(comptime config: Config) type {
                         defer allocator.free(argv);
                         var parser: Self = try .init(allocator, &.{argv});
                         defer parser.deinit(allocator);
+
+                        const base_index = if (diagnosis) |diag| diag.base_index else 0;
+                        if (diagnosis) |diag| diag.setBaseIndex(value.index);
+                        defer if (diagnosis) |diag| diag.setBaseIndex(base_index);
+
                         @field(result, name) = (try parser.parse(allocator, F, diagnosis));
                         value.used.* = true;
                         found = true;
@@ -482,6 +539,11 @@ pub fn CLI(comptime config: Config) type {
                             defer allocator.free(argv);
                             var parser: Self = try .init(allocator, &.{argv});
                             defer parser.deinit(allocator);
+
+                            const base_index = if (diagnosis) |diag| diag.base_index else 0;
+                            if (diagnosis) |diag| diag.setBaseIndex(value.index);
+                            defer if (diagnosis) |diag| diag.setBaseIndex(base_index);
+
                             @field(result, name) = (try parser.parse(allocator, F, diagnosis));
                             value.used.* = true;
                             found = true;
@@ -499,6 +561,10 @@ pub fn CLI(comptime config: Config) type {
                     var parser: Self = try .init(allocator, &.{});
                     defer parser.deinit(allocator);
                     @field(result, name) = blk: {
+                        const base_index = if (diagnosis) |diag| diag.base_index else 0;
+                        if (diagnosis) |diag| diag.setBaseIndex(self.args.len);
+                        defer if (diagnosis) |diag| diag.setBaseIndex(base_index);
+
                         if (parser.parse(allocator, F, diagnosis)) |ret| {
                             break :blk ret;
                         } else |err| {
@@ -527,10 +593,13 @@ pub fn CLI(comptime config: Config) type {
                             break :blk null;
                         } else {
                             if (diagnosis) |diag| {
-                                try diag.pushError(.{ .missing_option = .{
+                                try diag.pushError(.{
+                                    .i = null,
+                                    .info = .{
+                                        .missing_option = name,
+                                    },
                                     .type_id = typeid(Struct),
-                                    .option = name,
-                                } });
+                                });
                             }
                             return error.ParserError;
                         }
@@ -564,11 +633,20 @@ pub fn CLI(comptime config: Config) type {
                         index = item.index;
                         if (std.mem.eql(u8, item.arg, name)) {
                             item.used.* = true;
+
+                            const base_index = if (diagnosis) |diag| diag.base_index else 0;
+                            if (diagnosis) |diag| diag.setBaseIndex(item.index);
+                            defer if (diagnosis) |diag| diag.setBaseIndex(base_index);
+
                             return @unionInit(Union, name, try self.parse(allocator, F, diagnosis));
                         }
                     } else {
                         if (diagnosis) |diag| {
-                            try diag.pushError(.missing_subcmd);
+                            try diag.pushError(.{
+                                .i = null,
+                                .info = .missing_subcmd,
+                                .type_id = typeid(Union),
+                            });
                         }
                         return Error.ParserError;
                     }
@@ -580,11 +658,11 @@ pub fn CLI(comptime config: Config) type {
                     if (diagnosis) |diag| {
                         var iter = self.iterator();
                         const value = iter.next().?;
-                        try diag.pushError(.{ .invaild_subcmd = .{
+                        try diag.pushError(.{
                             .i = value.index,
+                            .info = .invaild_subcmd,
                             .type_id = typeid(Union),
-                            .name = value.arg,
-                        } });
+                        });
                     }
                     return Error.ParserError;
                 }

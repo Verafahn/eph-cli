@@ -50,7 +50,7 @@ pub fn main(init: std.process.Init) !void {
     const ret2 = cliparser.parse(gpa, ArgsStep2, &diag) catch |err| {
         if (err == error.OutOfMemory) return err;
         for (diag.errors.items) |e| {
-            log.err("{any}", .{e});
+            log.err("{?},{s},{any}", .{ e.i, e.type_id, e.info });
         }
         return;
     };
